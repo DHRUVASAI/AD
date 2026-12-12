@@ -1,0 +1,6 @@
+{
+  "name": "AdPulse Orchestrate — Campaign Budget & Evaluation Suite",
+  "description": "Multimodal AI campaign budget orchestrator, concurrent batch execution engine, and whole-agent evaluator across 30 client campaigns and 500 scored marketing requests.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
