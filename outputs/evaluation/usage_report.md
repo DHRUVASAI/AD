@@ -1,18 +1,18 @@
 # Token Usage and Cost Analysis
 
-- **Generated at**: 2026-12-12T14:59:42.954Z
+- **Generated at**: 2026-12-12T16:42:46.725Z
 - **Requests processed**: 500
-- **Total model calls**: 194
-- **Total input tokens**: 725,323
-- **Total output tokens**: 111,627
-- **Total tokens**: 836,950
-- **Average tokens per request**: 1,674
-- **Estimated total cost (USD)**: $0.117183
-- **Estimated cost per request (USD)**: $0.000234
+- **Total model calls**: 50
+- **Total input tokens**: 653,350
+- **Total output tokens**: 108,858
+- **Total tokens**: 762,208
+- **Average tokens per request**: 1,524
+- **Estimated total cost (USD)**: $0.108878
+- **Estimated cost per request (USD)**: $0.000218
 
 ## Per-Model Breakdown
 
 | Provider | Model | Model Calls | Input Tokens | Output Tokens | Total Tokens | Estimated Cost (USD) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Google Gemini API | `gemini-3.5-flash-lite` | 194 | 725,323 | 111,627 | 836,950 | $0.117183 |
-| **Total** | — | **194** | **725,323** | **111,627** | **836,950** | **$0.117183** |
+| Google Gemini API | `gemini-3.5-flash-lite` | 50 | 653,350 | 108,858 | 762,208 | $0.108878 |
+| **Total** | — | **50** | **653,350** | **108,858** | **762,208** | **$0.108878** |

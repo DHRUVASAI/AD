@@ -2,7 +2,11 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import { serializeOutputCsv } from '../lib/csv';
-import { generateEvaluationMarkdown, generateUsageReportMarkdown } from '../lib/evaluator';
+import {
+  evaluateAgentPlan,
+  generateEvaluationMarkdown,
+  generateUsageReportMarkdown,
+} from '../lib/evaluator';
 import { AsyncMutex, runConcurrentBatch } from '../lib/orchestrator';
 import type { AgentRunResult, CaseEvaluationVerdict } from '../lib/types';
 import { GEMINI_MODEL, runCampaignAgent, runCampaignAgentBatch } from '../server/agent';
@@ -77,6 +81,9 @@ async function main() {
   }
 
   const completed = new Map<string, AgentRunResult>();
+  if (!resume && fs.existsSync(checkpointPath)) {
+    fs.unlinkSync(checkpointPath);
+  }
   if (resume && fs.existsSync(checkpointPath)) {
     const lines = fs.readFileSync(checkpointPath, 'utf8').split('\n').filter(Boolean);
     for (const line of lines) {
@@ -153,9 +160,15 @@ async function main() {
     }
   }
 
-  const ordered = requests
-    .map((r) => completed.get(r.case_id))
-    .filter((r): r is AgentRunResult => Boolean(r));
+  const ordered: AgentRunResult[] = requests
+    .map((r): AgentRunResult | undefined => {
+      const res = completed.get(r.case_id);
+      if (!res) return undefined;
+      const bundle = repo.getCaseEvidenceBundle(r.case_id);
+      const freshEval = bundle ? evaluateAgentPlan(bundle, res.output) : res.evaluation;
+      return freshEval ? { ...res, evaluation: freshEval } : { ...res };
+    })
+    .filter((r): r is AgentRunResult => r !== undefined);
 
   if (ordered.length !== requests.length) {
     console.error(
@@ -163,6 +176,12 @@ async function main() {
     );
     process.exit(1);
   }
+
+  // Persist refreshed verdicts back to checkpoint so live web dashboard matches evaluation.md
+  atomicWrite(
+    checkpointPath,
+    ordered.map((r) => JSON.stringify(r)).join('\n') + '\n'
+  );
 
   const csv = serializeOutputCsv(ordered.map((r) => r.output));
   const verdicts = ordered
@@ -204,11 +223,17 @@ async function main() {
   atomicWrite(path.join(process.cwd(), 'outputs', 'evaluation', 'usage_report.md'), usageMd);
 
   const passCount = verdicts.filter((v) => v.overall === 'PASS').length;
+  const warnCount = verdicts.filter((v) => v.overall === 'WARN').length;
+  const failCount = verdicts.filter((v) => v.overall === 'FAIL').length;
+  const avgScore =
+    verdicts.length > 0
+      ? (verdicts.reduce((s, v) => s + v.overall_score, 0) / verdicts.length).toFixed(2)
+      : '0';
   const totalTok = ordered.reduce((s, r) => s + r.usage.total_tokens, 0);
   const totalCost = ordered.reduce((s, r) => s + r.usage.estimated_cost_usd, 0);
 
   console.log(
-    `COMPLETE: ${ordered.length}/${requests.length} rows written | Rubric PASS=${passCount}/${verdicts.length} | Total tokens=${totalTok.toLocaleString()} | Est. cost=$${totalCost.toFixed(4)}`
+    `COMPLETE: ${ordered.length}/${requests.length} rows written | Rubric PASS=${passCount} WARN=${warnCount} FAIL=${failCount} (avg ${avgScore}/100) | Total tokens=${totalTok.toLocaleString()} | Est. cost=$${totalCost.toFixed(4)}`
   );
   console.log(`Written:\n  - ${csvPath}\n  - ${evalPath}\n  - ${usagePath}\n  - ${tracesPath}`);
 }

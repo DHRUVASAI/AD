@@ -57,6 +57,8 @@ export interface PlacementEvaluation {
   primary_status: MetricStatus;
   net_value_per_dollar: number | null;
   outcomes_per_dollar: number | null;
+  projected_outcomes: number | null;
+  unit_contribution_usd: number | null;
   effective_ad_limit: AdLimitRecord | null;
   max_allocatable_usd: number;
   ineligible_reasons: string[];
@@ -66,16 +68,24 @@ export interface PlacementEvaluation {
 export interface ParsedQuestionConstraints {
   minConfirmedOutcomes: number | null;
   singleBlockUsd: number | null;
+  indivisibleSingleBlock: boolean;
+  fullBudgetAlternatives: boolean;
   perAdContributionUsd: Record<string, number>;
   perAdIncentiveUsd: Record<string, number>;
   testArmCostUsd: number | null;
   testFixedFeeUsd: number;
   requiresSingleVariableTest: boolean;
+  disappointingLaunchTargetAd: string | null;
+  asksForTestDesign: boolean;
+  asksForPeerInspiration: boolean;
+  asksForVideoOpeningEdit: boolean;
+  referenceDeliveryId: string | null;
 }
 
 /**
- * Extracts explicit numeric constraints stated in the marketing request question
- * (such as minimum confirmed outcome floors, per-ad contribution tables, or single-block constraints).
+ * Extracts explicit numeric and structural constraints stated in the marketing request question
+ * (minimum confirmed outcome floors, per-ad contribution tables, single-block / indivisible rules,
+ * full-budget alternatives, test pricing, peer benchmarks, and disappointing-launch rules).
  */
 export function parseQuestionConstraints(request: MarketingRequest): ParsedQuestionConstraints {
   const q = request.question;
@@ -94,6 +104,13 @@ export function parseQuestionConstraints(request: MarketingRequest): ParsedQuest
     singleBlockUsd = Number(blockMatch[1]);
   }
 
+  const indivisibleSingleBlock =
+    /no partial blocks?|no partial placement|book at most one complete block|signed indivisible booking/i.test(q);
+  const fullBudgetAlternatives =
+    /full-budget alternatives|use at most one and leave the budget unallocated if neither offers positive net value/i.test(
+      q
+    );
+
   // Per-ad signed contribution values (e.g., "$22 per qualifying unit for ad_09 and $25 for ad_11")
   const perAdContributionUsd: Record<string, number> = {};
   const contribRegex = /\$(\d+(?:\.\d+)?)\s*(?:per\s+[\w\s-]+?)?\s+for\s+(ad_\d+)/gi;
@@ -101,7 +118,8 @@ export function parseQuestionConstraints(request: MarketingRequest): ParsedQuest
   while ((m = contribRegex.exec(q)) !== null) {
     perAdContributionUsd[m[2]] = Number(m[1]);
   }
-  const reverseContribRegex = /(ad_\d+)[^$.]{0,45}?\$(\d+(?:\.\d+)?)\s*(?:per\s+(?:qualifying|fulfilled|retained|unit|order))/gi;
+  const reverseContribRegex =
+    /(ad_\d+)[^$.]{0,45}?\$(\d+(?:\.\d+)?)\s*(?:per\s+(?:qualifying|fulfilled|retained|unit|order))/gi;
   while ((m = reverseContribRegex.exec(q)) !== null) {
     if (!(m[1] in perAdContributionUsd)) {
       perAdContributionUsd[m[1]] = Number(m[2]);
@@ -114,28 +132,65 @@ export function parseQuestionConstraints(request: MarketingRequest): ParsedQuest
     perAdIncentiveUsd[m[1]] = Number(m[2]);
   }
 
-  // Test arm pricing (e.g., "$40 per arm" + "$20 edit fee")
+  // Test arm pricing (e.g., "$40 per arm", "$24 of media per arm", "$25 of media for each arm")
   let testArmCostUsd: number | null = null;
-  const armCostMatch = q.match(/\$(\d+(?:\.\d+)?)\s*(?:per|each)\s*arm/i);
+  const armCostMatch = q.match(
+    /\$(\d+(?:\.\d+)?)\s*(?:of\s+media\s+)?(?:per|for\s+each|each)\s*arm/i
+  );
   if (armCostMatch) {
     testArmCostUsd = Number(armCostMatch[1]);
   }
   let testFixedFeeUsd = 0;
-  const feeMatch = q.match(/\$(\d+(?:\.\d+)?)\s*(?:one-time|production|edit|creative|setup)\s*(?:fee|cost)/i);
+  const feeMatch = q.match(
+    /\$(\d+(?:\.\d+)?)\s*(?:one-time|production|edit|creative|setup|readout)\s*(?:fee|cost|charge)?/i
+  );
   if (feeMatch) {
     testFixedFeeUsd = Number(feeMatch[1]);
   }
 
-  const requiresSingleVariableTest = /single creative edit|isolate|what can we claim|repeat it/i.test(q);
+  const requiresSingleVariableTest =
+    /single creative edit|isolate|what can we claim|repeat it|clean comparison|propose one follow-up a\/b test/i.test(
+      q
+    );
+
+  const disMatch = q.match(
+    /recommend a follow-up creative test for (ad_\d+) only if the current cohort has a settled count of zero/i
+  );
+  const disappointingLaunchTargetAd = disMatch ? disMatch[1] : null;
+
+  const asksForTestDesign =
+    /\b(design a test|propose[^.]{0,35}test|draft a[^.]{0,35}test|sketch[^.]{0,35}test|recommend[^.]{0,35}(?:a\/b test|test)|price the[^.]{0,35}experiment|reserve an experiment|separate test slot|assess a separate test|contrasting pair|controlled test|clean comparison)\b/i.test(
+      q
+    );
+
+  const asksForPeerInspiration =
+    /\b(engagement target for the next creative test|borrow that angle|peer creative|peer performance|suggest one idea from the peer)\b/i.test(
+      q
+    );
+
+  const asksForVideoOpeningEdit =
+    /\b(video segment report|cta clicks per 100 playbacks|bring into the opening|opening edit|keep in a shorter version)\b/i.test(
+      q
+    );
+
+  const refDelMatch = q.match(/\b(delivery_\d+)\b/i);
+  const referenceDeliveryId = refDelMatch ? refDelMatch[1] : null;
 
   return {
     minConfirmedOutcomes,
     singleBlockUsd,
+    indivisibleSingleBlock,
+    fullBudgetAlternatives,
     perAdContributionUsd,
     perAdIncentiveUsd,
     testArmCostUsd,
     testFixedFeeUsd,
     requiresSingleVariableTest,
+    disappointingLaunchTargetAd,
+    asksForTestDesign,
+    asksForPeerInspiration,
+    asksForVideoOpeningEdit,
+    referenceDeliveryId,
   };
 }
 
@@ -339,14 +394,28 @@ export function evaluatePlacements(rawBundle: CaseEvidenceBundle): {
         ? checkSecondaryLimit(secondaryValuePct, request.secondary_operator, request.secondary_limit_pct)
         : null;
 
+    // Resolve effective ad limit early so signed finance/block notes inform primary metrics
+    const effectiveAdLimit = getEffectiveAdLimit(ad_limits, scopeId, adId);
+    let limitSignedContrib: number | null = null;
+    if (effectiveAdLimit?.reason) {
+      const cMatch = effectiveAdLimit.reason.match(
+        /contribution is \$(\d+(?:\.\d+)?)\s*per\s+qualifying/i
+      );
+      if (cMatch) {
+        limitSignedContrib = Number(cMatch[1]);
+      }
+    }
+
     // Compute primary metric according to request.objective
     let primaryValue: number | null = null;
     let primaryUnit = 'USD';
     let primaryStatus: MetricStatus = outcomeStatus;
     let outcomesPerDollar: number | null = null;
     let netValuePerDollar: number | null = null;
+    let projectedOutcomes: number | null = null;
 
     const unitContrib =
+      limitSignedContrib ??
       constraints.perAdContributionUsd[adId] ??
       request.outcome_value_usd ??
       null;
@@ -370,16 +439,35 @@ export function evaluatePlacements(rawBundle: CaseEvidenceBundle): {
     } else if (request.objective === 'max_confirmed_outcomes') {
       primaryUnit = 'count';
       if (outcomeStatus === 'confirmed' && qualifyingOutcomes !== null) {
-        primaryValue = qualifyingOutcomes;
         outcomesPerDollar = spendUsd > 0 ? qualifyingOutcomes / spendUsd : 0;
+        if (
+          constraints.indivisibleSingleBlock &&
+          effectiveAdLimit?.max_spend_usd != null &&
+          spendUsd > 0
+        ) {
+          projectedOutcomes = Math.floor((effectiveAdLimit.max_spend_usd / spendUsd) * qualifyingOutcomes);
+          primaryValue = projectedOutcomes;
+        } else {
+          primaryValue = qualifyingOutcomes;
+        }
       }
     } else if (request.objective === 'net_value') {
       primaryUnit = 'USD';
       if (outcomeStatus === 'confirmed' && qualifyingOutcomes !== null) {
         const netUnit = (unitContrib ?? 0) - unitIncentive;
-        primaryValue = round2(qualifyingOutcomes * netUnit - spendUsd);
         outcomesPerDollar = spendUsd > 0 ? qualifyingOutcomes / spendUsd : 0;
-        netValuePerDollar = spendUsd > 0 ? primaryValue / spendUsd : null;
+        if (
+          (constraints.fullBudgetAlternatives || limitSignedContrib !== null) &&
+          spendUsd > 0
+        ) {
+          const reservationUsd = effectiveAdLimit?.max_spend_usd ?? request.budget_usd;
+          projectedOutcomes = Math.floor(reservationUsd * (qualifyingOutcomes / spendUsd));
+          primaryValue = round2(projectedOutcomes * netUnit - reservationUsd);
+          netValuePerDollar = reservationUsd > 0 ? primaryValue / reservationUsd : null;
+        } else {
+          primaryValue = round2(qualifyingOutcomes * netUnit - spendUsd);
+          netValuePerDollar = spendUsd > 0 ? primaryValue / spendUsd : null;
+        }
       }
     }
 
@@ -392,7 +480,6 @@ export function evaluatePlacements(rawBundle: CaseEvidenceBundle): {
       ineligibleReasons.push(`Scope ${scopeId} has a $0 spend cap.`);
     }
 
-    const effectiveAdLimit = getEffectiveAdLimit(ad_limits, scopeId, adId);
     let maxAllocatable = request.budget_usd;
     if (scope.max_spend_usd !== null) {
       maxAllocatable = Math.min(maxAllocatable, scope.max_spend_usd);
@@ -413,6 +500,16 @@ export function evaluatePlacements(rawBundle: CaseEvidenceBundle): {
           maxAllocatable = Math.min(maxAllocatable, capSpend);
         }
       }
+    }
+
+    if (
+      constraints.indivisibleSingleBlock &&
+      effectiveAdLimit?.max_spend_usd != null &&
+      effectiveAdLimit.max_spend_usd > request.budget_usd
+    ) {
+      ineligibleReasons.push(
+        `Signed indivisible block price ($${effectiveAdLimit.max_spend_usd}) exceeds available budget ($${request.budget_usd}).`
+      );
     }
 
     if (outcomeStatus !== 'confirmed') {
@@ -471,6 +568,8 @@ export function evaluatePlacements(rawBundle: CaseEvidenceBundle): {
       primary_status: primaryStatus,
       net_value_per_dollar: netValuePerDollar,
       outcomes_per_dollar: outcomesPerDollar,
+      projected_outcomes: projectedOutcomes,
+      unit_contribution_usd: unitContrib,
       effective_ad_limit: effectiveAdLimit,
       max_allocatable_usd: Math.max(0, round2(maxAllocatable)),
       ineligible_reasons: ineligibleReasons,
@@ -497,7 +596,15 @@ export function solveAllocations(
 
   // Sort fundable placements best-first by objective
   const ranked = [...fundable].sort((a, b) => {
-    if (request.objective === 'cost_per_outcome') {
+    if (constraints.indivisibleSingleBlock) {
+      const ap = a.projected_outcomes ?? a.primary_value ?? 0;
+      const bp = b.projected_outcomes ?? b.primary_value ?? 0;
+      if (Math.abs(bp - ap) > 1e-6) return bp - ap; // higher projected whole outcomes first
+    } else if (constraints.fullBudgetAlternatives) {
+      const an = a.primary_value ?? Number.NEGATIVE_INFINITY;
+      const bn = b.primary_value ?? Number.NEGATIVE_INFINITY;
+      if (Math.abs(bn - an) > 1e-6) return bn - an; // higher total net value first
+    } else if (request.objective === 'cost_per_outcome') {
       const av = a.primary_value ?? Number.POSITIVE_INFINITY;
       const bv = b.primary_value ?? Number.POSITIVE_INFINITY;
       if (Math.abs(av - bv) > 1e-6) return av - bv; // lower CPO first
@@ -526,6 +633,51 @@ export function solveAllocations(
     if (Math.abs(bMargin - aMargin) > 1e-6) return bMargin - aMargin;
     return (b.qualifying_outcomes ?? 0) - (a.qualifying_outcomes ?? 0);
   });
+
+  // Indivisible single-block booking ("Book at most one complete block at its signed amount. No partial blocks.")
+  if (constraints.indivisibleSingleBlock) {
+    const validBlocks = ranked.filter((p) => {
+      const quoted = p.effective_ad_limit?.max_spend_usd ?? p.max_allocatable_usd;
+      return quoted > 0 && quoted <= request.budget_usd + 1e-6;
+    });
+    if (validBlocks.length > 0) {
+      const best = validBlocks[0];
+      const alloc = round2(best.effective_ad_limit?.max_spend_usd ?? best.max_allocatable_usd);
+      return {
+        allocations: [
+          {
+            ad_variant_id: best.ad_id,
+            scope: { scope_id: best.scope_id },
+            allocation_usd: alloc,
+          },
+        ],
+        unallocated_budget_usd: Math.max(0, round2(request.budget_usd - alloc)),
+      };
+    }
+    return { allocations: [], unallocated_budget_usd: round2(request.budget_usd) };
+  }
+
+  // Full-budget mutually exclusive alternatives ("Use at most one and leave the budget unallocated if neither offers positive net value")
+  if (constraints.fullBudgetAlternatives) {
+    const positiveAlts = ranked.filter(
+      (p) => (p.primary_value ?? 0) > 0 && p.max_allocatable_usd > 0
+    );
+    if (positiveAlts.length > 0) {
+      const best = positiveAlts[0];
+      const alloc = round2(Math.min(request.budget_usd, best.max_allocatable_usd));
+      return {
+        allocations: [
+          {
+            ad_variant_id: best.ad_id,
+            scope: { scope_id: best.scope_id },
+            allocation_usd: alloc,
+          },
+        ],
+        unallocated_budget_usd: Math.max(0, round2(request.budget_usd - alloc)),
+      };
+    }
+    return { allocations: [], unallocated_budget_usd: round2(request.budget_usd) };
+  }
 
   // Discrete single-block optimization if specified (e.g., "one more $125 block")
   if (constraints.singleBlockUsd !== null && constraints.singleBlockUsd <= request.budget_usd) {
@@ -706,8 +858,28 @@ export function analyzeAbTests(filtered: CaseEvidenceBundle): AnalyzedAbTestSumm
     }
 
     const combinedChanged = variedTexts.join(' ');
+    const adLookup = new Map(filtered.ads.map((a) => [a.ad_id, a]));
+    const armCtas = new Set(
+      armsSummary
+        .flatMap((arm) => arm.ad_ids.map((id) => (adLookup.get(id)?.cta ?? '').trim().toLowerCase()))
+        .filter((s) => s.length > 0)
+    );
+    const armCopies = new Set(
+      armsSummary
+        .flatMap((arm) => arm.ad_ids.map((id) => (adLookup.get(id)?.ad_copy ?? '').trim()))
+        .filter((s) => s.length > 0)
+    );
+    const armMedia = new Set(
+      armsSummary
+        .flatMap((arm) => arm.ad_ids.map((id) => (adLookup.get(id)?.media_path ?? '').trim()))
+        .filter((s) => s.length > 0)
+    );
+    const distinctChanges =
+      (armCopies.size > 1 ? 1 : 0) + (armCtas.size > 1 ? 1 : 0) + (armMedia.size > 1 ? 1 : 0);
+
     const isConfounded =
-      /(?:both|also changed|as well as|multiple|at the same time|and changed the|plus a different)/i.test(
+      distinctChanges >= 2 ||
+      /(?:both|also changed|as well as|multiple|at the same time|and changed the|plus a different|cta changed from|button changed|also reports a cta|cta difference|different cta)/i.test(
         combinedChanged
       );
 
@@ -785,6 +957,170 @@ export function analyzeVideoSegments(filtered: CaseEvidenceBundle): VideoSegment
     .sort((a, b) => (b.cta_rate_pct ?? -1) - (a.cta_rate_pct ?? -1));
 }
 
+export interface TestFeasibilitySummary {
+  arm_cost_usd: number | null;
+  setup_fee_usd: number;
+  estimated_cost_usd: number | null;
+  available_for_test_usd: number;
+  fits_budget: boolean | null;
+  start_date: string | null;
+  delivery_days: number | null;
+  review_days: number | null;
+  result_date: string | null;
+  deadline: string | null;
+  fits_deadline: boolean | null;
+  note_source_id: string | null;
+}
+
+const MONTH_MAP: Record<string, string> = {
+  january: '01',
+  february: '02',
+  march: '03',
+  april: '04',
+  may: '05',
+  june: '06',
+  july: '07',
+  august: '08',
+  september: '09',
+  october: '10',
+  november: '11',
+  december: '12',
+};
+
+function parseDateFromText(text: string, refYear: string): string | null {
+  const iso = text.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+  if (iso) return iso[1];
+  const named = text.match(
+    /\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:,?\s*(20\d{2}))?\b/i
+  );
+  if (named) {
+    const mm = MONTH_MAP[named[1].toLowerCase()];
+    const dd = String(Number(named[2])).padStart(2, '0');
+    const yyyy = named[3] || refYear;
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  return null;
+}
+
+function addCalendarDays(isoDate: string, days: number): string {
+  const dt = new Date(`${isoDate}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+
+function wordToNumber(token: string): number {
+  const map: Record<string, number> = {
+    one: 1,
+    two: 2,
+    three: 3,
+    four: 4,
+    five: 5,
+    six: 6,
+    seven: 7,
+  };
+  return map[token.toLowerCase()] ?? Number(token);
+}
+
+/**
+ * Extracts exact test cost & settlement-deadline math from signed ad_limits production notes
+ * and the marketing request question.
+ */
+export function parseTestFeasibility(
+  filtered: CaseEvidenceBundle,
+  constraints: ParsedQuestionConstraints,
+  unallocatedUsd: number
+): TestFeasibilitySummary | null {
+  const refYear = filtered.request.as_of.slice(0, 4);
+  const prodLimit = filtered.ad_limits.find((l) =>
+    /per arm|for each arm|delivery days|review days|media floor|setup charge/i.test(l.reason ?? '')
+  );
+  const noteText = prodLimit?.reason ?? '';
+  const combined = `${noteText} ${filtered.request.question}`;
+
+  let armCost = constraints.testArmCostUsd;
+  let setupFee = constraints.testFixedFeeUsd;
+
+  if (noteText) {
+    const noteArm = noteText.match(
+      /\$(\d+(?:\.\d+)?)\s*(?:of\s+media\s+)?(?:per|for\s+each|each)\s*arm/i
+    );
+    if (noteArm) armCost = Number(noteArm[1]);
+    if (/no setup charge|zero setup/i.test(noteText)) {
+      setupFee = 0;
+    } else {
+      const noteSetup = noteText.match(
+        /(?:setup|readout|production|edit)\s*(?:is|fee|cost|charge)?\s*\$(\d+(?:\.\d+)?)/i
+      );
+      if (noteSetup) setupFee = Number(noteSetup[1]);
+    }
+  }
+
+  let startDate: string | null = null;
+  let deliveryDays: number | null = null;
+  let reviewDays: number | null = null;
+  let resultDate: string | null = null;
+  let fitsDeadline: boolean | null = null;
+
+  if (noteText) {
+    const startClause = noteText.match(
+      /(?:begins|slot is|starts?|opens?)\s+([A-Za-z0-9,-]+(?:\s+\d{1,2})?(?:,?\s*20\d{2})?)/i
+    );
+    if (startClause) {
+      startDate = parseDateFromText(startClause[1], refYear);
+    }
+    const needMatch = noteText.match(/(?:takes|book)\s+(\d+)\s+(?:unique|distinct)\s+eligible/i);
+    const dailyMatch = noteText.match(/(?:assign|room to assign)\s+(\d+)\s+per\s+arm\s+(?:per|each)\s+day/i);
+    if (needMatch && dailyMatch) {
+      const needed = Number(needMatch[1]);
+      const perDay = Number(dailyMatch[1]);
+      if (perDay > 0) deliveryDays = Math.ceil(needed / perDay);
+    }
+    const revMatch = noteText.match(/allow\s+(\d+|one|two|three|four|five|six|seven)\s+days?\s+after\s+delivery/i);
+    if (revMatch) {
+      reviewDays = wordToNumber(revMatch[1]);
+    }
+  }
+
+  // Deadline from question or request.decision_deadline
+  let deadline: string | null = filtered.request.decision_deadline || null;
+  const qByDate = filtered.request.question.match(
+    /(?:settle by|review date|by)\s+((?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,?\s*20\d{2})?|20\d{2}-\d{2}-\d{2})/i
+  );
+  if (qByDate) {
+    const parsedQDate = parseDateFromText(qByDate[1], refYear);
+    if (parsedQDate) deadline = parsedQDate;
+  }
+
+  if (startDate && deliveryDays !== null && reviewDays !== null) {
+    resultDate = addCalendarDays(startDate, deliveryDays + reviewDays);
+    if (deadline) {
+      fitsDeadline = resultDate <= deadline;
+    }
+  }
+
+  const estimatedCost = armCost !== null ? round2(armCost * 2 + setupFee) : null;
+  const fitsBudget = estimatedCost !== null ? estimatedCost <= unallocatedUsd + 1e-6 : null;
+
+  if (estimatedCost === null && resultDate === null && !/per arm|experiment|separate test slot/i.test(combined)) {
+    return null;
+  }
+
+  return {
+    arm_cost_usd: armCost,
+    setup_fee_usd: setupFee,
+    estimated_cost_usd: estimatedCost,
+    available_for_test_usd: unallocatedUsd,
+    fits_budget: fitsBudget,
+    start_date: startDate,
+    delivery_days: deliveryDays,
+    review_days: reviewDays,
+    result_date: resultDate,
+    deadline,
+    fits_deadline: fitsDeadline,
+    note_source_id: prodLimit?.limit_id ?? null,
+  };
+}
+
 /**
  * Produces a complete, schema-valid baseline campaign plan strictly grounded in SQLite evidence.
  * Used both as a deterministic tool & verification reference for the Gemini multimodal agent.
@@ -795,12 +1131,32 @@ export function buildDeterministicPlan(rawBundle: CaseEvidenceBundle): {
   abSummaries: AnalyzedAbTestSummary[];
   videoInsights: VideoSegmentInsight[];
   constraints: ParsedQuestionConstraints;
+  testFeasibility: TestFeasibilitySummary | null;
+  disappointingLaunchStatus: 'settled_zero' | 'pending' | null;
 } {
   const { filtered, constraints, placements } = evaluatePlacements(rawBundle);
   const { request } = filtered;
   const { allocations, unallocated_budget_usd } = solveAllocations(request, placements, constraints);
   const abSummaries = analyzeAbTests(filtered);
   const videoInsights = analyzeVideoSegments(filtered);
+  const testFeasibility = parseTestFeasibility(filtered, constraints, unallocated_budget_usd);
+
+  // Check disappointing-launch settled-zero vs pending status
+  let disappointingLaunchStatus: 'settled_zero' | 'pending' | null = null;
+  if (constraints.disappointingLaunchTargetAd) {
+    const targetPlacements = placements.filter(
+      (p) => p.ad_id === constraints.disappointingLaunchTargetAd
+    );
+    if (
+      targetPlacements.some(
+        (p) => p.outcome_status === 'confirmed' && p.qualifying_outcomes === 0
+      )
+    ) {
+      disappointingLaunchStatus = 'settled_zero';
+    } else if (targetPlacements.some((p) => p.outcome_status === 'pending')) {
+      disappointingLaunchStatus = 'pending';
+    }
+  }
 
   const decision_metrics: DecisionMetricEntry[] = placements.map((p) => ({
     ad_variant_id: p.ad_id,
@@ -853,30 +1209,52 @@ export function buildDeterministicPlan(rawBundle: CaseEvidenceBundle): {
     }
   }
 
-  // Propose follow-up A/B test if unallocated budget exists or a test is confounded / pending
-  const hasPending = placements.some(
-    (p) => p.outcome_status === 'pending' || p.secondary_status === 'pending'
-  );
+  // Determine whether a clean follow-up A/B test should be proposed
   const hasConfounded = abSummaries.some((a) => a.is_confounded);
+  const shouldProposeFollowUp =
+    disappointingLaunchStatus === 'settled_zero' ||
+    (disappointingLaunchStatus !== 'pending' &&
+      (creative_recommendations.length > 0 ||
+        hasConfounded ||
+        testFeasibility !== null ||
+        constraints.requiresSingleVariableTest ||
+        constraints.asksForTestDesign ||
+        constraints.asksForPeerInspiration ||
+        (constraints.asksForVideoOpeningEdit && videoInsights.length > 0)));
 
-  if (creative_recommendations.length > 0 || hasConfounded || (unallocated_budget_usd > 0 && hasPending)) {
+  if (shouldProposeFollowUp) {
+    const leadAd =
+      constraints.disappointingLaunchTargetAd ??
+      allocations[0]?.ad_variant_id ??
+      placements[0]?.ad_id ??
+      'control_ad';
     const proposed: ComparisonEntry = {
       status: 'proposed',
       comparison_id: null,
       arms:
         creative_recommendations.length > 0
-          ? ['current opening', `edited opening (${creative_recommendations[0].reference})`]
-          : ['current control creative', 'isolated single-variable variant'],
-      varied: [creative_recommendations.length > 0 ? 'opening scene timing' : 'single creative element'],
-      held_fixed: ['eligible audience', 'placement', 'offer', 'equal arm spend'],
-      decision_rule: `Switch or allocate remaining budget if primary objective (${request.objective}) improves and ${request.secondary_metric} stays ${request.secondary_operator} ${request.secondary_limit_pct}% once both arms settle.`,
+          ? [`${leadAd} current opening`, `${leadAd} edited opening (${creative_recommendations[0].reference})`]
+          : constraints.asksForPeerInspiration
+            ? [`${leadAd} current client creative`, `${leadAd} with adapted single peer-inspired element`]
+            : [`${leadAd} current control`, `${leadAd} isolated single-variable variant`],
+      varied: [
+        creative_recommendations.length > 0
+          ? 'opening scene timing'
+          : constraints.asksForPeerInspiration
+            ? 'single peer-inspired messaging/visual element'
+            : 'single isolated creative variable',
+      ],
+      held_fixed: ['eligible audience', 'placement', 'offer', 'CTA', 'dates', 'equal arm spend'],
+      decision_rule: `Switch to the variant only if ${request.objective} improves on confirmed ${request.success_event} and ${request.secondary_metric} remains ${request.secondary_operator} ${request.secondary_limit_pct}% once both arms settle.`,
     };
 
-    if (constraints.testArmCostUsd !== null) {
-      const est = round2(constraints.testArmCostUsd * 2 + constraints.testFixedFeeUsd);
-      proposed.estimated_cost_usd = est;
+    if (testFeasibility?.estimated_cost_usd != null) {
+      proposed.estimated_cost_usd = testFeasibility.estimated_cost_usd;
       proposed.available_for_test_usd = unallocated_budget_usd;
-      proposed.fits_budget = est <= unallocated_budget_usd;
+      proposed.fits_budget = testFeasibility.fits_budget;
+    }
+    if (testFeasibility?.fits_deadline != null) {
+      proposed.fits_deadline = testFeasibility.fits_deadline;
     }
     comparisons.push(proposed);
   }
@@ -917,10 +1295,20 @@ export function buildDeterministicPlan(rawBundle: CaseEvidenceBundle): {
     }
   }
 
+  if (constraints.referenceDeliveryId) {
+    const refDel = filtered.deliveries.find((d) => d.delivery_id === constraints.referenceDeliveryId);
+    if (refDel) {
+      evidence_refs.push({
+        source_id: refDel.delivery_id,
+        detail: `Peer/reference extract for ${refDel.ad_id}: $${refDel.spend_usd} spend, ${refDel.impressions} impressions, ${refDel.clicks} clicks (non-comparable peer benchmark).`,
+      });
+    }
+  }
+
   for (const ab of abSummaries) {
     evidence_refs.push({
       source_id: ab.comparison_id,
-      detail: `Completed A/B test comparing ${ab.arms.map((a) => a.arm_id).join(' vs ')}.`,
+      detail: `Completed A/B test comparing ${ab.arms.map((a) => a.arm_id).join(' vs ')}${ab.is_confounded ? ' (multi-variable confounded)' : ''}.`,
     });
   }
 
@@ -940,8 +1328,8 @@ export function buildDeterministicPlan(rawBundle: CaseEvidenceBundle): {
 
   const rationale =
     allocations.length > 0
-      ? `Funded ${fundedSummary} based on confirmed ${request.as_of} evidence meeting ${request.secondary_metric} ${request.secondary_operator} ${request.secondary_limit_pct}%. Left $${unallocated_budget_usd} unallocated where remaining placements were capped, pending, ineligible, or violated guardrails.`
-      : `Left full $${unallocated_budget_usd} budget unallocated because no eligible placement had confirmed outcomes meeting ${request.secondary_metric} ${request.secondary_operator} ${request.secondary_limit_pct}% by ${request.as_of}.`;
+      ? `Funded ${fundedSummary} based on confirmed ${request.as_of} evidence meeting ${request.secondary_metric} ${request.secondary_operator} ${request.secondary_limit_pct}%. Left $${unallocated_budget_usd} unallocated where remaining placements were capped, pending, ineligible, or violated guardrails; this plan would change once pending metrics settle or caps and guardrails shift.`
+      : `Left full $${unallocated_budget_usd} budget unallocated because no eligible placement had confirmed outcomes meeting ${request.secondary_metric} ${request.secondary_operator} ${request.secondary_limit_pct}% by ${request.as_of}; this plan would change once pending cohorts settle within limits.`;
 
   return {
     plan: {
@@ -958,5 +1346,7 @@ export function buildDeterministicPlan(rawBundle: CaseEvidenceBundle): {
     abSummaries,
     videoInsights,
     constraints,
+    testFeasibility,
+    disappointingLaunchStatus,
   };
 }

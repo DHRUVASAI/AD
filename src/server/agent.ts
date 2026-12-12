@@ -13,8 +13,9 @@ import {
   buildDeterministicPlan,
   evaluatePlacements,
   round2,
+  type TestFeasibilitySummary,
 } from '../lib/optimizer';
-import { evaluateAgentPlan } from '../lib/evaluator';
+import { detectRationaleLeakage, evaluateAgentPlan } from '../lib/evaluator';
 import type {
   AgentRunResult,
   CaseEvidenceBundle,
@@ -286,24 +287,28 @@ function loadInlineImageParts(repo: DatasetRepository, bundle: CaseEvidenceBundl
   return parts;
 }
 
-const SYSTEM_INSTRUCTION = `You are a senior performance-marketing budget strategist and multimodal creative analyst.
-Synthesize crisp, accurate campaign plans strictly grounded in SQLite evidence available on or before the as_of cutoff date.
-Rules:
-1. Never fund placements with pending, unavailable, or failing secondary metrics, nor ineligible scopes or $0-capped placements.
-2. Keep unallocated_budget_usd based strictly on rollout allocations alone; track proposed test costs in comparisons_json.
-3. For completed A/B tests, include the exact recorded comparison_id and arm IDs. If multiple variables changed, flag confounding and do not credit a single isolated edit.
-4. For creative_recommendations, cite specific ad_variant_id (or null for a brand-new creative brief), visual/copy details, or exact MM:SS–MM:SS video timestamps when supported by evidence.
-5. Keep rationale concise (2–3 sentences) citing concrete numbers and explaining what would change the plan.`;
+const SYSTEM_INSTRUCTION = `You are a senior performance-marketing budget strategist and multimodal creative analyst at a top agency.
+Synthesize crisp, client-ready campaign plans strictly grounded in SQLite evidence available on or before the as_of cutoff date.
+Strict rules:
+1. Never fund placements with pending, unavailable, or failing secondary metrics, nor ineligible scopes or $0-capped placements. Respect indivisible single-block and mutually exclusive full-budget constraints.
+2. Keep unallocated_budget_usd based strictly on rollout allocations alone; track proposed test costs and deadline feasibility in comparisons_json.
+3. For completed A/B tests, include the exact recorded comparison_id and arm IDs. If multiple variables changed (e.g., copy AND CTA), explicitly state confounding and never credit a single isolated edit; propose a clean single-variable follow-up comparison when appropriate.
+4. For disappointing-launch requests with a settled-zero rule: ONLY propose a creative revision test if the target cohort has a confirmed settled count of 0; if pending, wait for settlement and do NOT propose a premature test.
+5. For peer-benchmark requests, read the actual peer ad copy/detail, explain why peer metrics cannot set a fair client benchmark, recommend one concrete adapted creative idea, and include a proposed single-variable client comparison.
+6. For creative_recommendations, cite specific ad_variant_id (or null for a brand-new brief), exact copy/artwork clearance details, or exact MM:SS–MM:SS video timestamps when supported by evidence. Leave creative_recommendations as [] on pure budget-only allocations where no creative edit, artwork clearance, video cut, or peer idea is needed.
+7. CLIENT-READY RATIONALE ONLY (CRITICAL): Write 2–4 crisp executive sentences directly for the client citing exact numbers (spend, outcomes, primary metric, secondary % vs guardrail limit, unallocated $) and explicitly stating what concrete evidence or change would alter the plan. NEVER include self-talk, hesitation, rhetorical questions ("?"), scratchpad verification ("Wait", "let's verify", "let me check", "actually"), or any mention of internal tools, prompts, solvers, or pre-computed answers ("verified optimal", "provided in the evidence", "allocation rules", "solver").`;
 
 function normalizeComparisons(
   rawComps: ComparisonEntry[] | undefined,
   baselineComps: ComparisonEntry[],
-  unallocatedUsd: number
+  unallocatedUsd: number,
+  testFeasibility: TestFeasibilitySummary | null,
+  disappointingLaunchStatus: 'settled_zero' | 'pending' | null
 ): ComparisonEntry[] {
   const list = Array.isArray(rawComps) ? rawComps : baselineComps;
   const cleaned: ComparisonEntry[] = [];
 
-  // Ensure every analyzed A/B test from SQLite is preserved
+  // Ensure every analyzed A/B test from SQLite is preserved with confounding note intact
   const analyzedById = new Map<string, ComparisonEntry>();
   for (const c of list) {
     if (c && c.status === 'analyzed' && c.comparison_id) {
@@ -318,32 +323,67 @@ function normalizeComparisons(
     }
   }
   for (const bc of baselineComps) {
-    if (bc.status === 'analyzed' && bc.comparison_id && !analyzedById.has(bc.comparison_id)) {
-      analyzedById.set(bc.comparison_id, bc);
+    if (bc.status === 'analyzed' && bc.comparison_id) {
+      const existing = analyzedById.get(bc.comparison_id);
+      if (!existing) {
+        analyzedById.set(bc.comparison_id, bc);
+      } else if (
+        /multiple variables changed/i.test(bc.finding ?? '') &&
+        !/confound|multiple variables|cannot isolate|cannot credit|full-ad|both/i.test(existing.finding ?? '')
+      ) {
+        existing.finding = `${existing.finding} Multiple variables changed between arms; treat as a full-ad comparison rather than crediting one isolated edit.`.trim();
+      }
     }
   }
   cleaned.push(...analyzedById.values());
 
-  // Add proposed tests with exact unallocated budget & fits_budget reconciliation
+  // Never emit a premature proposed test when a disappointing-launch target cohort is still pending
+  if (disappointingLaunchStatus === 'pending') {
+    return cleaned;
+  }
+
+  // Add proposed tests with exact unallocated budget, cost & deadline reconciliation
+  let hasProposed = false;
   for (const c of list) {
     if (c && c.status === 'proposed') {
+      hasProposed = true;
       const entry: ComparisonEntry = {
         status: 'proposed',
         comparison_id: null,
-        arms: Array.isArray(c.arms) ? c.arms : ['control', 'variant'],
-        varied: Array.isArray(c.varied) ? c.varied : ['single creative element'],
-        held_fixed: Array.isArray(c.held_fixed) ? c.held_fixed : ['audience', 'placement', 'offer'],
-        decision_rule: c.decision_rule || 'Switch if primary metric improves while secondary stays within limit.',
+        arms: Array.isArray(c.arms) && c.arms.length > 0 ? c.arms : ['control', 'variant'],
+        varied: Array.isArray(c.varied) && c.varied.length > 0 ? c.varied : ['single creative element'],
+        held_fixed:
+          Array.isArray(c.held_fixed) && c.held_fixed.length > 0
+            ? c.held_fixed
+            : ['audience', 'placement', 'offer', 'equal arm spend'],
+        decision_rule:
+          c.decision_rule || 'Switch if primary metric improves while secondary stays within limit.',
       };
-      if (typeof c.estimated_cost_usd === 'number' && !Number.isNaN(c.estimated_cost_usd)) {
-        entry.estimated_cost_usd = round2(c.estimated_cost_usd);
+      const estCost =
+        testFeasibility?.estimated_cost_usd != null
+          ? testFeasibility.estimated_cost_usd
+          : typeof c.estimated_cost_usd === 'number' && !Number.isNaN(c.estimated_cost_usd)
+            ? round2(c.estimated_cost_usd)
+            : null;
+      if (estCost !== null) {
+        entry.estimated_cost_usd = estCost;
         entry.available_for_test_usd = unallocatedUsd;
-        entry.fits_budget = entry.estimated_cost_usd <= unallocatedUsd + 1e-6;
+        entry.fits_budget = estCost <= unallocatedUsd + 1e-6;
       }
-      if (typeof c.fits_deadline === 'boolean') {
+      if (testFeasibility?.fits_deadline != null) {
+        entry.fits_deadline = testFeasibility.fits_deadline;
+      } else if (typeof c.fits_deadline === 'boolean') {
         entry.fits_deadline = c.fits_deadline;
       }
       cleaned.push(entry);
+    }
+  }
+
+  // If the request/evidence required a proposed follow-up comparison and the model omitted it, include baseline
+  if (!hasProposed) {
+    const baselineProposed = baselineComps.filter((c) => c.status === 'proposed');
+    for (const bp of baselineProposed) {
+      cleaned.push(bp);
     }
   }
 
@@ -353,7 +393,9 @@ function normalizeComparisons(
 function sanitizePlanOutput(
   bundle: CaseEvidenceBundle,
   candidate: Partial<OutputRow> & { extra_evidence_refs?: EvidenceRefEntry[] },
-  baseline: OutputRow
+  baseline: OutputRow,
+  testFeasibility: TestFeasibilitySummary | null = null,
+  disappointingLaunchStatus: 'settled_zero' | 'pending' | null = null
 ): OutputRow {
   const budget = bundle.request.budget_usd;
   const allocations = Array.isArray(candidate.allocations) ? candidate.allocations : baseline.allocations;
@@ -400,29 +442,107 @@ function sanitizePlanOutput(
   const validComps = normalizeComparisons(
     candidateRow.comparisons,
     baseline.comparisons,
-    finalUnallocated
+    finalUnallocated,
+    testFeasibility,
+    disappointingLaunchStatus
   );
 
   // Filter any non-SQLite hallucinated source IDs from extra refs
   const finalRefs = evalCheck.evidence.passed ? candidateRow.evidence_refs : baseline.evidence_refs;
+
+  // Filter any creative recommendations with unknown ad_variant_id
+  const validAdIds = new Set([...bundle.ads, ...bundle.peer_ads].map((a) => a.ad_id));
+  const rawCreatives =
+    candidateRow.creative_recommendations && candidateRow.creative_recommendations.length > 0
+      ? candidateRow.creative_recommendations
+      : baseline.creative_recommendations;
+  const finalCreatives = (rawCreatives ?? [])
+    .filter((cr) => cr && typeof cr.proposed_change === 'string' && cr.proposed_change.trim().length > 0)
+    .map((cr: CreativeRecommendationEntry) => ({
+      ad_variant_id:
+        cr.ad_variant_id && validAdIds.has(cr.ad_variant_id) ? cr.ad_variant_id : null,
+      element: cr.element || 'creative',
+      proposed_change: cr.proposed_change.trim(),
+      ...(cr.reference ? { reference: cr.reference } : {}),
+    }));
 
   return {
     case_id: bundle.request.case_id,
     allocations: finalAllocations,
     unallocated_budget_usd: finalUnallocated,
     decision_metrics: evalCheck.reasoning.passed ? candidateRow.decision_metrics : baseline.decision_metrics,
-    creative_recommendations: (candidateRow.creative_recommendations ?? []).map(
-      (cr: CreativeRecommendationEntry) => ({
-        ad_variant_id: cr.ad_variant_id ?? null,
-        element: cr.element || 'creative',
-        proposed_change: cr.proposed_change || '',
-        ...(cr.reference ? { reference: cr.reference } : {}),
-      })
-    ),
+    creative_recommendations: finalCreatives,
     comparisons: validComps,
     evidence_refs: finalRefs,
     rationale: candidateRow.rationale,
   };
+}
+
+const REWRITE_RATIONALE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    rewrites: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          case_id: { type: Type.STRING },
+          rationale: { type: Type.STRING },
+        },
+        required: ['case_id', 'rationale'],
+      },
+    },
+  },
+  required: ['rewrites'],
+};
+
+async function rewriteLeakedRationales(
+  ai: GoogleGenAI,
+  model: string,
+  flagged: Array<{ case_id: string; question: string; allocations: unknown; unallocated_usd: number; draft_rationale: string; defects: string[] }>
+): Promise<{ map: Map<string, string>; inTok: number; outTok: number }> {
+  const prompt = `Rewrite the following draft rationales into clean, final, client-facing executive summaries (2–3 declarative sentences each).
+Strictly fix EVERY listed defect:
+- Remove ALL self-talk, hesitation, question marks ("?"), scratchpad verification ("Wait", "let's verify", "actually"), and any mention of internal tools, solvers, rules, or precomputed plans ("verified optimal", "provided in the evidence", "allocation rules", "solver").
+- Accurately name EVERY funded ad_variant_id and exact dollar amount in \`allocations\` (and exact \`unallocated_usd\`).
+- State exact secondary percentages vs guardrail limits and what concrete evidence or change would alter the plan.
+
+Drafts to rewrite:
+${JSON.stringify(flagged)}`;
+
+  const resp = await ai.models.generateContent({
+    model,
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    config: {
+      systemInstruction:
+        'You are an executive marketing editor. Output polished, direct, client-ready rationales with zero self-talk, zero question marks, and zero internal meta-references.',
+      temperature: 0.1,
+      responseMimeType: 'application/json',
+      responseSchema: REWRITE_RATIONALE_SCHEMA,
+      ...getThinkingConfig(model),
+    },
+  });
+
+  const inTok = resp.usageMetadata?.promptTokenCount ?? 0;
+  const outTok =
+    (resp.usageMetadata?.candidatesTokenCount ?? 0) +
+    (resp.usageMetadata?.thoughtsTokenCount ?? 0);
+
+  const map = new Map<string, string>();
+  try {
+    const parsed = JSON.parse(resp.text ?? '{}') as {
+      rewrites?: Array<{ case_id: string; rationale: string }>;
+    };
+    for (const r of parsed.rewrites ?? []) {
+      if (r?.case_id && r?.rationale && detectRationaleLeakage(r.rationale).length === 0) {
+        map.set(r.case_id, r.rationale.trim());
+      }
+    }
+  } catch {
+    // Ignore parse error; caller keeps existing rationale and evaluator flags honestly
+  }
+
+  return { map, inTok, outTok };
 }
 
 /**
@@ -656,14 +776,17 @@ export async function runCampaignAgent(
     const promptText = `Case: ${requestHeader}
 Brief Summary: ${String(briefData.brief_markdown ?? '').slice(0, 650)}
 Placements (as_of ${bundle.request.as_of}): ${JSON.stringify(evidenceData)}
+Peer Ads: ${JSON.stringify(bundle.peer_ads.slice(0, 2).map((a) => ({ ad_id: a.ad_id, brand: a.brand, copy: (a.ad_copy ?? '').slice(0, 220), cta: a.cta, media: a.media_path })))}
 A/B Tests: ${JSON.stringify(abData)}
 Video Segments: ${JSON.stringify(videoData)}
-Verified Optimal Allocation: ${JSON.stringify(solverData)}
+Test Feasibility: ${JSON.stringify(det.testFeasibility)}
+Disappointing Launch Status: ${JSON.stringify(det.disappointingLaunchStatus)}
+Selected Budget Plan: ${JSON.stringify(solverData)}
 
 Return concise JSON with:
-- creative_recommendations (keep/edit/new creative ideas grounded in copy, visual image, or video timestamp window when relevant; [] if none needed)
-- comparisons (all analyzed A/B tests with exact comparison_id & arm IDs + proposed follow-up A/B test with estimated_cost_usd/available_for_test_usd/fits_budget/fits_deadline when relevant)
-- rationale (2-3 crisp sentences explaining the allocations, guardrails, pending/blocked options, and what would change the plan).`;
+- creative_recommendations (keep/edit/new creative ideas grounded in copy, visual image, artwork clearance, peer creative, or video timestamp window when relevant; [] on pure budget-only allocations)
+- comparisons (all analyzed A/B tests with exact comparison_id & arm IDs + proposed single-variable follow-up A/B test with estimated_cost_usd/available_for_test_usd/fits_budget/fits_deadline when relevant)
+- rationale (2-4 crisp client-facing sentences citing exact metrics, guardrails, pending/blocked options, and what would change the plan; ZERO self-talk, zero question marks, zero mentions of solvers or provided plans).`;
 
     const resp = await ai.models.generateContent({
       model,
@@ -692,7 +815,36 @@ Return concise JSON with:
     );
   }
 
-  const finalOutput = sanitizePlanOutput(bundle, parsedCandidate, det.plan);
+  let finalOutput = sanitizePlanOutput(
+    bundle,
+    parsedCandidate,
+    det.plan,
+    det.testFeasibility,
+    det.disappointingLaunchStatus
+  );
+
+  // Automatic clean rewrite if any rationale self-talk / internal-artifact leakage is detected
+  const leakDefects = detectRationaleLeakage(finalOutput.rationale);
+  if (leakDefects.length > 0) {
+    const rw = await rewriteLeakedRationales(ai, model, [
+      {
+        case_id: caseId,
+        question: bundle.request.question,
+        allocations: finalOutput.allocations,
+        unallocated_usd: finalOutput.unallocated_budget_usd,
+        draft_rationale: finalOutput.rationale,
+        defects: leakDefects,
+      },
+    ]);
+    calls++;
+    inputTokens += rw.inTok;
+    outputTokens += rw.outTok;
+    const cleanText = rw.map.get(caseId);
+    if (cleanText) {
+      finalOutput = { ...finalOutput, rationale: cleanText };
+    }
+  }
+
   const evaluation = evaluateAgentPlan(bundle, finalOutput);
 
   recordTrace(
@@ -810,6 +962,10 @@ export async function runCampaignAgentBatch(
       },
     ];
 
+    const refPeerDelivery = det.constraints.referenceDeliveryId
+      ? bundle.deliveries.find((d) => d.delivery_id === det.constraints.referenceDeliveryId)
+      : null;
+
     const compactPayload = {
       case_id: caseId,
       brand: bundle.brief?.brand ?? bundle.request.campaign_id,
@@ -821,10 +977,29 @@ export async function runCampaignAgentBatch(
       question: bundle.request.question,
       ads: bundle.ads.slice(0, 6).map((a) => ({
         id: a.ad_id,
-        copy: (a.ad_copy ?? '').slice(0, 120),
+        copy: (a.ad_copy ?? '').slice(0, 180),
         cta: a.cta,
         media: a.media_path,
       })),
+      peer_ads:
+        det.constraints.asksForPeerInspiration && bundle.peer_ads.length > 0
+          ? bundle.peer_ads.slice(0, 2).map((a) => ({
+              id: a.ad_id,
+              brand: a.brand,
+              copy: (a.ad_copy ?? '').slice(0, 220),
+              cta: a.cta,
+              media: a.media_path,
+            }))
+          : [],
+      peer_ref_delivery: refPeerDelivery
+        ? {
+            id: refPeerDelivery.delivery_id,
+            ad_id: refPeerDelivery.ad_id,
+            spend: refPeerDelivery.spend_usd,
+            impressions: refPeerDelivery.impressions,
+            clicks: refPeerDelivery.clicks,
+          }
+        : null,
       placements: placements.map((p) => ({
         ad: p.ad_id,
         scope: p.scope_id,
@@ -832,12 +1007,17 @@ export async function runCampaignAgentBatch(
         eligible: p.scope.eligible === 1,
         spend: p.spend_usd,
         out: p.qualifying_outcomes,
-        primary: p.primary_value,
-        sec: p.secondary_value_pct,
+        primary_metric: bundle.request.objective,
+        primary_value: p.primary_value,
+        unit_contrib_usd: p.unit_contribution_usd,
+        projected_outcomes: p.projected_outcomes,
+        net_val_per_dollar: p.net_value_per_dollar != null ? round2(p.net_value_per_dollar) : null,
+        sec_pct: p.secondary_value_pct,
         sec_status: p.secondary_status,
-        meets: p.secondary_meets_limit,
+        meets_limit: p.secondary_meets_limit,
         cap: p.max_allocatable_usd,
         fundable: p.fundable,
+        limit_note: p.effective_ad_limit?.reason ? p.effective_ad_limit.reason.slice(0, 380) : null,
         blocked: p.ineligible_reasons.slice(0, 2),
       })),
       ab_tests: abSummaries.map((ab) => ({
@@ -851,10 +1031,11 @@ export async function runCampaignAgentBatch(
           cpo: a.cost_per_outcome,
           sec: a.secondary_value_pct,
           meets: a.secondary_meets_limit,
+          changed: a.changed_element.slice(0, 200),
         })),
-        held_fixed: ab.held_fixed.slice(0, 120),
+        held_fixed: ab.held_fixed.slice(0, 140),
       })),
-      video_segments: videoInsights.slice(0, 4).map((v) => ({
+      video_segments: videoInsights.slice(0, 5).map((v) => ({
         id: v.segment_report_id,
         ad: v.ad_id,
         window: v.timestamp_window,
@@ -862,19 +1043,26 @@ export async function runCampaignAgentBatch(
         cta_clicks: v.cta_clicks,
         cta_rate: v.cta_rate_pct,
       })),
-      verified_allocations: det.plan.allocations,
+      test_feasibility: det.testFeasibility,
+      disappointing_launch_rule:
+        det.disappointingLaunchStatus === 'settled_zero'
+          ? `CONFIRMED ZERO OUTCOMES on ${det.constraints.disappointingLaunchTargetAd} — MUST recommend a creative revision AND propose a follow-up creative test for ${det.constraints.disappointingLaunchTargetAd}.`
+          : det.disappointingLaunchStatus === 'pending'
+            ? `COHORT STILL PENDING on ${det.constraints.disappointingLaunchTargetAd} — DO NOT propose a creative revision test; wait for settlement.`
+            : null,
+      selected_allocations: det.plan.allocations,
       unallocated_budget_usd: det.plan.unallocated_budget_usd,
     };
 
     return { caseId, bundle, det, traces, compactPayload };
   });
 
-  const promptText = `Synthesize structured campaign strategy plans for the following ${prepared.length} marketing requests.
+  const promptText = `Synthesize structured, client-ready campaign strategy plans for the following ${prepared.length} marketing requests.
 Return ONE entry in \`plans\` for EVERY input case_id, matching the exact case_id string.
 For each case:
-- creative_recommendations: actionable keep/edit/new creative recommendations citing specific ad_variant_id (or null for new brief), copy/visual detail, or video MM:SS–MM:SS window when relevant ([] if none needed).
-- comparisons: include every completed A/B test using its exact comparison_id and arm IDs (flagging multi-variable confounding when present), plus any proposed single-variable follow-up test with estimated_cost_usd/available_for_test_usd/fits_budget/fits_deadline when relevant.
-- rationale: 2–3 concise sentences citing exact figures, guardrails, pending/blocked options, and what would change the plan.
+- creative_recommendations: actionable keep/edit/new creative recommendations citing specific ad_variant_id (or null for new brief), copy/artwork clearance detail from limit_note, peer_ads detail, or exact video MM:SS–MM:SS window when relevant. Use [] on pure budget-only allocations or pending disappointing-launch cohorts where no creative revision is warranted yet.
+- comparisons: include EVERY completed A/B test using its exact comparison_id and arm IDs (explicitly noting multi-variable confounding whenever confounded=true), PLUS a proposed single-variable follow-up comparison whenever requested, confounded, peer-inspired, video-edit, test_feasibility is present, or disappointing_launch_rule states CONFIRMED ZERO OUTCOMES (NEVER propose a premature revision test when disappointing_launch_rule states COHORT STILL PENDING). Use exact numbers from test_feasibility for estimated_cost_usd, available_for_test_usd, fits_budget, and fits_deadline.
+- rationale: 2–4 direct, polished client-facing sentences that accurately name EVERY ad_variant_id and exact dollar amount in selected_allocations (never contradict selected_allocations!), cite exact primary values and secondary % vs limits, and state what concrete evidence/change would alter the plan. STRICTLY ZERO self-talk ("Wait", "let's verify", "actually"), ZERO question marks ("?"), and ZERO references to solvers, rules, or precomputed plans ("verified optimal", "provided in the evidence").
 
 Cases:
 ${JSON.stringify(prepared.map((p) => p.compactPayload))}`;
@@ -890,13 +1078,11 @@ ${JSON.stringify(prepared.map((p) => p.compactPayload))}`;
     },
   });
 
-  const totalIn = resp.usageMetadata?.promptTokenCount ?? 0;
-  const totalOut =
+  let totalIn = resp.usageMetadata?.promptTokenCount ?? 0;
+  let totalOut =
     (resp.usageMetadata?.candidatesTokenCount ?? 0) +
     (resp.usageMetadata?.thoughtsTokenCount ?? 0);
-  const perCaseIn = Math.round(totalIn / prepared.length);
-  const perCaseOut = Math.round(totalOut / prepared.length);
-  const batchLatencyMs = Date.now() - startMs;
+  let totalCalls = 1;
 
   let parsedPlans: Array<Partial<OutputRow> & { case_id: string }> = [];
   try {
@@ -912,9 +1098,58 @@ ${JSON.stringify(prepared.map((p) => p.compactPayload))}`;
 
   const byCaseId = new Map(parsedPlans.map((p) => [p.case_id, p]));
 
-  return prepared.map((item, idx) => {
+  // Sanitize all items and detect any rationale leakage or funded-ad omission for automatic clean rewrite
+  const sanitized = prepared.map((item) => {
     const cand = byCaseId.get(item.caseId) ?? {};
-    const finalOutput = sanitizePlanOutput(item.bundle, cand, item.det.plan);
+    return sanitizePlanOutput(
+      item.bundle,
+      cand,
+      item.det.plan,
+      item.det.testFeasibility,
+      item.det.disappointingLaunchStatus
+    );
+  });
+
+  const leakedItems = sanitized
+    .map((out, idx) => {
+      const defects = [...detectRationaleLeakage(out.rationale)];
+      for (const a of out.allocations) {
+        const numOnly = a.ad_variant_id.replace(/^ad_/i, '');
+        if (!new RegExp(`\\b(${a.ad_variant_id}|ad\\s*${numOnly})\\b`, 'i').test(out.rationale)) {
+          defects.push(`Rationale omitted funded ad ${a.ad_variant_id} ($${a.allocation_usd})`);
+        }
+      }
+      return {
+        idx,
+        case_id: out.case_id,
+        question: prepared[idx].bundle.request.question,
+        allocations: out.allocations,
+        unallocated_usd: out.unallocated_budget_usd,
+        draft_rationale: out.rationale,
+        defects,
+      };
+    })
+    .filter((x) => x.defects.length > 0);
+
+  if (leakedItems.length > 0) {
+    const rw = await rewriteLeakedRationales(ai, model, leakedItems);
+    totalCalls++;
+    totalIn += rw.inTok;
+    totalOut += rw.outTok;
+    for (const item of leakedItems) {
+      const clean = rw.map.get(item.case_id);
+      if (clean) {
+        sanitized[item.idx] = { ...sanitized[item.idx], rationale: clean };
+      }
+    }
+  }
+
+  const perCaseIn = Math.round(totalIn / prepared.length);
+  const perCaseOut = Math.round(totalOut / prepared.length);
+  const batchLatencyMs = Date.now() - startMs;
+
+  return prepared.map((item, idx) => {
+    const finalOutput = sanitized[idx];
     const evaluation = evaluateAgentPlan(item.bundle, finalOutput);
 
     // Give exact remainder tokens to first item so sum across batch matches API response exactly
@@ -945,7 +1180,7 @@ ${JSON.stringify(prepared.map((p) => p.compactPayload))}`;
       case_id: item.caseId,
       model,
       provider: 'Google Gemini API',
-      calls: idx === 0 ? 1 : 0, // Count actual model API calls cleanly without inflating total call count
+      calls: idx === 0 ? totalCalls : 0, // Count actual model API calls cleanly without inflating total call count
       input_tokens: inTok,
       output_tokens: outTok,
       total_tokens: inTok + outTok,
