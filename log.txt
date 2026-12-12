@@ -1,0 +1,56 @@
+## [2026-12-12T12:47:00Z] SESSION START
+
+tool=Google AI Studio Build
+model=gemini-4-neon
+Repo Root: /app/applet
+Branch: main
+Worktree: main
+
+## [2026-12-12T12:47:20Z] Initial Architecture, SQLite Engine, Gemini Agent, Dashboard, and Unit Tests
+
+User Prompt:
+Build a complete, production-grade prototype for the HackerRank Orchestrate December 2026 ("Are the Campaigns Working?") challenge by cloning interviewstreet/hackerrank-orchestrate-december26, analyzing the historical dataset across 30 client campaigns, building an AI orchestration agent (not purely deterministic/regex) and whole-agent evaluator, handling concurrent job executions without race conditions, writing unit tests and documentation, and producing the output.csv schema. [Note: Attached kickoff CSVs, briefs, and media paths omitted for brevity.]
+
+Agent Response Summary:
+Cloned interviewstreet/hackerrank-orchestrate-december26 into dataset_repo/ and inspected all 8 read-only SQLite schemas (ads, case_scopes, delivery_report, outcome_reports, secondary_reports, ad_limits, ab_tests, video_segment_metrics), 30 campaign briefs, 37 sample worked cases, and 500 scored requests. Implemented the pure optimization & guardrail engine (src/lib/optimizer.ts), RFC 4180 CSV serializer/parser (src/lib/csv.ts), race-condition-free concurrent job orchestrator with FIFO AsyncMutex, PerKeyLock, exponential backoff, and cancellation (src/lib/orchestrator.ts), whole-agent Evidence/Reasoning/Decision evaluator and markdown report generators (src/lib/evaluator.ts), parameterized node:sqlite repository (src/server/dataset.ts), server-side multimodal & tool-calling Gemini agent (src/server/agent.ts), Express API + SSE server (server.ts), CLI submission runner (src/cli/run_submission.ts), 4-view React dashboard (Campaigns, Requests & Agent, Orchestrator, Evaluator & Exports), and 12 node:test unit tests. Verified 37/37 exact allocation match against sample_output.csv, 12/12 unit tests passing, and browser visual/interactive verification via playwright-cli.
+
+Actions:
+- Cloned https://github.com/interviewstreet/hackerrank-orchestrate-december26.git into dataset_repo/ and inspected all 8 SQLite database schemas.
+- Installed @google/genai@latest and configured package.json scripts (dev, start, build, test, lint).
+- Built src/lib/types.ts, src/lib/csv.ts, src/lib/optimizer.ts, src/lib/orchestrator.ts, src/lib/evaluator.ts.
+- Built src/server/dataset.ts, src/server/agent.ts, server.ts, src/cli/run_submission.ts, and README.md.
+- Built modular UI components under src/components/ (OverviewView, WorkbenchView, OrchestratorView, EvaluatorView) and src/App.tsx.
+- Created unit test suites src/lib/optimizer.test.ts, src/lib/orchestrator.test.ts, src/lib/evaluator.test.ts; ran `npx --yes tsx --test` (12/12 passing, including 37/37 exact sample ground-truth match).
+- Verified live app in headless Chromium across desktop (1440x900) and mobile (390x844) viewports, fixed constraint-strip wrapping and cached Sample 37 baseline evaluation, and verified clean TypeScript build and lint.
+
+Context:
+tool=Google AI Studio Build
+model=gemini-4-neon
+Branch: main
+Worktree: main
+Note: Earlier sub-turns prior to context compaction were summarized above; no credentials or secrets included.
+
+## [2026-12-12T14:37:10Z] Full 500-Case Gemini Run, Model Verification, Evaluation Reports, and Submission Packaging
+
+User Prompt:
+Complete everything still missing for submission: generate the full 500-row output.csv using GEMINI_API_KEY, verify the Gemini model name works with a normal API key outside AI Studio or switch to a real public model name, generate evaluation/evaluation.md (one verdict for all 500 scored cases), evaluation/usage_report.md for the full 500-case run, scored agent traces, fix README npm install peer dependency note (--legacy-peer-deps), package clean code.zip excluding dataset_repo/, public/assets/aistudio/, node_modules/, and .env files, create log.txt, agent-trace.zip, and chat_transcript.zip, and run final validation on output.csv.
+
+Agent Response Summary:
+Tested live Gemini API model compatibility using the configured server-side GEMINI_API_KEY. Verified that gemini-3.5-flash-lite is the active public Gemini API model (fast ~1s response, standard API key compatible) and updated src/server/agent.ts to default to process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'. Added a lean focused synthesis schema and multi-case batched synthesis (runCampaignAgentBatch, 10 cases/call) plus an RPM token pacer and crash-safe JSONL checkpoint/resume in src/cli/run_submission.ts to complete all 500 scored cases cleanly within the 15 RPM Free Tier quota. Executed the full 500-case scored batch (500/500 Rubric PASS, 194 model calls, 836,950 total tokens, $0.1172 est. cost) writing output.csv, evaluation/evaluation.md, evaluation/usage_report.md, and evaluation/traces/scored_traces.json. Verified output.csv (exact header, LF endings, 500 matching case_ids, 100% valid compact JSON arrays, 0 budget mismatches). Updated README.md with --legacy-peer-deps and exact reproduction flags, staged and zipped clean code.zip, and created log.txt, agent-trace.zip, and chat_transcript.zip.
+
+Actions:
+- Verified live API responses: gemini-3.5-flash-lite succeeded cleanly (~1.0s); gemini-2.5-flash returned 404 deprecated; gemini-4-hydrogen hit Free Tier quota under unpaced burst.
+- Updated src/server/dataset.ts to auto-detect DATASET_DIR, ./dataset, or ./dataset_repo/dataset for portable code.zip execution.
+- Updated src/server/agent.ts with configurable GEMINI_MODEL (default gemini-3.5-flash-lite), lean FOCUSED_SYNTHESIS_SCHEMA, and runCampaignAgentBatch (10 cases per Gemini call).
+- Updated src/cli/run_submission.ts with RpmPacer, JSONL checkpoint/resume, and root output emission to output.csv, evaluation/evaluation.md, evaluation/usage_report.md, and evaluation/traces/scored_traces.json.
+- Ran full 500-case scored batch via `npx --yes tsx src/cli/run_submission.ts --split=scored --batch-size=10 --concurrency=3 --rpm=12 --mode=gemini_hybrid --dataset=dataset_repo/dataset --out=.` -> 500/500 rows written, 500/500 PASS, 836,950 total tokens ($0.117183).
+- Validated output.csv (500 rows, exact header, LF endings, 1:1 case_id order, all _json cells valid arrays, 0 budget mismatches), evaluation/evaluation.md (500/500 verdicts), and evaluation/usage_report.md.
+- Updated README.md with --legacy-peer-deps setup and exact CLI reproduction command.
+- Built and verified code.zip (excluding dataset_repo/, public/assets/aistudio/, node_modules/, dist/, .env*, outputs/, and archives), agent-trace.zip, and chat_transcript.zip (containing log.txt and agent-trace.zip at root).
+
+Context:
+tool=Google AI Studio Build
+model=gemini-4-neon
+Branch: main
+Worktree: main
+Redactions/Notes: GEMINI_API_KEY value redacted from all logs and traces. Google AI Studio Build is a hosted web coding environment without a local ~/.claude or ~/.codex JSONL directory; a structured sanitized session trace was exported under agent-trace/ai-studio-build/session-trace.jsonl and packaged into agent-trace.zip per agent_trace_instructions.md ("Other tools and hosted chats").

@@ -46,6 +46,20 @@ async function startServer() {
   const storeMutex = new AsyncMutex();
   const singleRunLock = new PerKeyLock();
   const resultsByCaseId = new Map<string, AgentRunResult>();
+
+  // Hydrate previously executed Gemini batch results if checkpoint exists
+  const checkpointFile = path.join(OUTPUTS_DIR, 'checkpoint_scored.jsonl');
+  if (fs.existsSync(checkpointFile)) {
+    for (const line of fs.readFileSync(checkpointFile, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const rec = JSON.parse(line) as AgentRunResult;
+        if (rec?.case_id && rec?.output) resultsByCaseId.set(rec.case_id, rec);
+      } catch {
+        // Ignore partial line
+      }
+    }
+  }
   let activeAbortController: AbortController | null = null;
   let currentBatchState: BatchJobState = {
     job_id: 'idle',

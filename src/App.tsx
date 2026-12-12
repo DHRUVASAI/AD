@@ -158,7 +158,7 @@ export default function App() {
           </div>
           <div className="flex items-center justify-between">
             <span>Model Engine</span>
-            <span className="font-mono text-teal-400">gemini-4-hydrogen</span>
+            <span className="font-mono text-teal-400">gemini-3.5-flash-lite</span>
           </div>
           {batchState.status === 'running' && (
             <div className="pt-1.5 border-t border-slate-800 font-mono text-teal-300">

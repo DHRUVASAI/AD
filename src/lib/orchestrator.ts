@@ -150,7 +150,7 @@ export interface ConcurrentRunOutput<TResult> {
 export async function runConcurrentBatch<TItem, TResult>(
   options: ConcurrentRunOptions<TItem, TResult>
 ): Promise<ConcurrentRunOutput<TResult>> {
-  const concurrency = Math.max(1, Math.min(12, Math.floor(options.concurrency)));
+  const concurrency = Math.max(1, Math.min(24, Math.floor(options.concurrency)));
   const stateMutex = new AsyncMutex();
   const keyLock = new PerKeyLock();
 

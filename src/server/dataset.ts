@@ -17,6 +17,15 @@ import type {
   VideoSegmentMetricRecord,
 } from '../lib/types';
 
+function resolveDefaultDatasetDir(): string {
+  if (process.env.DATASET_DIR) return path.resolve(process.env.DATASET_DIR);
+  const rootDataset = path.resolve(process.cwd(), 'dataset');
+  if (fs.existsSync(path.join(rootDataset, 'marketing_requests.csv'))) {
+    return rootDataset;
+  }
+  return path.resolve(process.cwd(), 'dataset_repo/dataset');
+}
+
 export class DatasetRepository {
   public readonly datasetDir: string;
   public readonly mediaDir: string;
@@ -37,7 +46,7 @@ export class DatasetRepository {
   private sampleGroundTruthById = new Map<string, OutputRow>();
   private briefsByCampaignId = new Map<string, CampaignBrief>();
 
-  constructor(datasetDir = path.resolve(process.cwd(), 'dataset_repo/dataset')) {
+  constructor(datasetDir = resolveDefaultDatasetDir()) {
     this.datasetDir = path.resolve(datasetDir);
     this.mediaDir = path.resolve(this.datasetDir, 'media');
 

@@ -479,7 +479,10 @@ export function WorkbenchView({
                 {activeEval && (
                   <div className="text-xs font-mono flex items-center gap-3 py-1.5">
                     <span className="text-slate-500">
-                      Source: <strong className="text-slate-800">{isGeminiPlan ? 'gemini-4-hydrogen' : 'Deterministic Baseline'}</strong>
+                      Source:{' '}
+                      <strong className="text-slate-800">
+                        {isGeminiPlan ? detail.agent_run?.usage.model : 'Deterministic Baseline'}
+                      </strong>
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded font-semibold ${
